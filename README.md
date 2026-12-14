@@ -26,7 +26,7 @@ It uses the community-documented [Twinkly REST API](https://xled-docs.readthedoc
 ## Installation
 
 1. In Hubitat, go to **Drivers Code** → **New Driver**.
-2. Paste the contents of [`twinkly-hubitat-driver.groovy`](twinkly-hubitat-driver.groovy) and click **Save**.
+2. Paste the contents of [`twinkly-hubitat-driver.groovy`](twinkly_driver.groovy) and click **Save**.
 3. Go to **Devices** → **Add Device** → **Virtual**.
 4. Create a device and select **Twinkly Local** as its type.
 5. Enter the Twinkly IP address in **Preferences** and save.
