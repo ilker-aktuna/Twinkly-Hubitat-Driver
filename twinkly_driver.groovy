@@ -4,6 +4,12 @@
  * Written by ilker Aktuna
  */
 import groovy.json.JsonOutput
+import groovy.transform.Field
+
+// Twinkly scale: [hue 0-359, saturation 0-255]
+@Field static final Map FLASH_COLORS = [
+    "red": [0, 255], "orange": [30, 255], "yellow": [55, 255], "green": [120, 255],
+    "cyan": [180, 255], "blue": [240, 255], "purple": [280, 255], "pink": [330, 255], "white": [0, 0]]
 
 metadata {
     definition(name: "Twinkly Local", namespace: "ice", author: "Ice", singleThreaded: true) {
@@ -18,6 +24,13 @@ metadata {
 
         command "setTwinklyMode", [[name: "Mode*", type: "ENUM",
                 constraints: ["off", "color", "effect", "movie", "demo", "playlist"]]]
+
+        command "flashColor", [
+                [name: "Color*", type: "ENUM", constraints: ["red", "orange", "yellow", "green",
+                        "cyan", "blue", "purple", "pink", "white"]],
+                [name: "Seconds", type: "NUMBER", description: "Default 10"],
+                [name: "Level", type: "NUMBER", description: "Brightness 1-100, default 100"]]
+        command "setEffectByName", [[name: "Name*", type: "STRING"]]
 
         attribute "twinklyMode", "string"
         attribute "connection", "string"
@@ -54,7 +67,12 @@ def initialize() {
         case "10": runEvery10Minutes("refresh"); break
         case "30": runEvery30Minutes("refresh"); break
     }
-    if (deviceIp) runIn(2, "refresh")
+    if (deviceIp) {
+        // unschedule() above also cancels a pending flash restore, so run it now
+        if (state.flashSnapshot) runIn(1, "restoreAfterFlash")
+        runIn(3, "refresh")
+        runIn(5, "loadDeviceInfo")
+    }
 }
 
 def logsOff() {
@@ -64,6 +82,7 @@ def logsOff() {
 // ---------- Switch / Level ----------
 
 def on() {
+    cancelFlash()
     String target = onMode ?: "last"
     if (target == "last") target = state.lastMode ?: "movie"
     // "movie" fails if nothing is uploaded, so fall back to a built-in effect
@@ -71,12 +90,14 @@ def on() {
 }
 
 def off() {
+    cancelFlash()
     def current = apiGet("led/mode")?.mode
     if (current) rememberMode(current)
     setMode("off")
 }
 
 def setLevel(level, duration = null) {
+    cancelFlash()
     int value = clamp(level, 0, 100)
     if (value == 0) {
         off()
@@ -94,6 +115,7 @@ private boolean postBrightness(int value) {
 // ---------- Color (firmware 2.7.1+) ----------
 
 def setColor(Map color) {
+    cancelFlash()
     int hue = clamp(color.hue != null ? color.hue : (device.currentValue("hue") ?: 0), 0, 100)
     int sat = clamp(color.saturation != null ? color.saturation : (device.currentValue("saturation") ?: 100), 0, 100)
 
@@ -127,6 +149,7 @@ def setSaturation(saturation) {
 // ---------- Effects ----------
 
 def setEffect(number) {
+    cancelFlash()
     List effects = state.effects ?: loadEffects()
     int index = number as int
     if (index < 0 || index >= effects.size()) {
@@ -145,6 +168,41 @@ def setEffect(number) {
         state.effectIndex = index
         sendEvent(name: "effectName", value: effect.name)
     }
+}
+
+// Uploaded movies keep their own names, built-in effects are "Effect 1", "Effect 2", ...
+def setEffectByName(String name) {
+    String wanted = name?.trim()
+    if (!wanted) return
+
+    List effects = state.effects ?: loadEffects()
+    int index = effects.findIndexOf { it.name.equalsIgnoreCase(wanted) }
+    if (index < 0) {
+        // It may have been uploaded after the last refresh
+        effects = loadEffects()
+        index = effects.findIndexOf { it.name.equalsIgnoreCase(wanted) }
+    }
+    if (index < 0) {
+        log.warn "No effect named '${wanted}'. Available: ${effects*.name.join(', ')}"
+        return
+    }
+    setEffect(index)
+}
+
+// Picks up effect changes made outside Hubitat (e.g. in the Twinkly app)
+private void syncCurrentEffect(String mode) {
+    if (!(mode in ["effect", "movie"])) return
+
+    def current = apiGet(mode == "effect" ? "led/effects/current" : "led/movies/current", true)
+    def id = mode == "effect" ? current?.effect_id : current?.id
+    if (id == null) return
+
+    List effects = state.effects ?: []
+    int index = effects.findIndexOf { it.type == mode && (it.id as int) == (id as int) }
+    if (index < 0) return
+
+    state.effectIndex = index
+    sendEvent(name: "effectName", value: effects[index].name)
 }
 
 def setNextEffect() {
@@ -184,9 +242,113 @@ private List loadEffects() {
     return effects
 }
 
+// ---------- Flash (temporary color, then restore) ----------
+
+// No events are sent during a flash, so Hubitat rules do not see it as a state change
+def flashColor(String colorName, seconds = null, level = null) {
+    List hs = FLASH_COLORS[colorName?.trim()?.toLowerCase()]
+    if (!hs) {
+        log.warn "Unknown color '${colorName}'. Use one of: ${FLASH_COLORS.keySet().join(', ')}"
+        return
+    }
+    int duration = clamp(seconds ?: 10, 1, 3600)
+    int brightness = clamp(level ?: 100, 1, 100)
+
+    // A flash during a flash keeps the original snapshot
+    if (!state.flashSnapshot) {
+        def mode = apiGet("led/mode")?.mode
+        def color = apiGet("led/color", true)
+        if (!mode || color?.hue == null) {
+            log.warn "Flash skipped: device state could not be read (color needs firmware 2.7.1+)"
+            return
+        }
+        def current = apiGet("led/out/brightness", true)
+        state.flashSnapshot = [
+                mode: mode == "rt" ? (state.lastMode ?: "off") : mode,
+                effectId: mode == "effect" ? apiGet("led/effects/current", true)?.effect_id : null,
+                color: [hue: color.hue, saturation: color.saturation, value: color.value],
+                brightness: current?.value != null ? [mode: current.mode, value: current.value] : null]
+    }
+
+    state.flashUntil = now() + duration * 1000L
+    state.flashRetries = 0
+    runIn(duration, "restoreAfterFlash")
+
+    boolean ok = apiPost("led/color", [hue: hs[0], saturation: hs[1], value: 255]) &&
+            apiPost("led/out/brightness", [mode: "enabled", type: "A", value: brightness]) &&
+            apiPost("led/mode", [mode: "color"])
+    if (!ok) {
+        log.warn "Flash failed, restoring previous state"
+        restoreAfterFlash()
+    }
+}
+
+def restoreAfterFlash() {
+    Map snapshot = state.flashSnapshot
+    if (!snapshot) return
+
+    boolean settingsOk = restoreFlashSettings(snapshot)
+    Map body = [mode: snapshot.mode]
+    if (snapshot.effectId != null) body.effect_id = snapshot.effectId
+
+    if (apiPost("led/mode", body) && settingsOk) {
+        clearFlash()
+        return
+    }
+
+    int retries = (state.flashRetries ?: 0) as int
+    if (retries < 3) {
+        state.flashRetries = retries + 1
+        runIn(10, "restoreAfterFlash")
+    } else {
+        log.warn "Could not restore the state after flash"
+        clearFlash()
+    }
+}
+
+// A new command during a flash wins: restore color and brightness, then let the command set the mode
+private void cancelFlash() {
+    Map snapshot = state.flashSnapshot
+    if (!snapshot) return
+
+    unschedule("restoreAfterFlash")
+    restoreFlashSettings(snapshot)
+    clearFlash()
+}
+
+private boolean restoreFlashSettings(Map snapshot) {
+    boolean ok = apiPost("led/color", snapshot.color)
+    if (snapshot.brightness) {
+        ok = apiPost("led/out/brightness", snapshot.brightness + [type: "A"]) && ok
+    }
+    return ok
+}
+
+private void clearFlash() {
+    state.remove("flashSnapshot")
+    state.remove("flashUntil")
+    state.remove("flashRetries")
+}
+
+// ---------- Device info ----------
+
+// Shown in the "Data" section of the Hubitat device page
+def loadDeviceInfo() {
+    def info = apiGet("gestalt", true)
+    if (info) {
+        [deviceName: info.device_name, model: info.product_code,
+         ledCount: info.number_of_led, ledProfile: info.led_profile].each { key, value ->
+            if (value != null) updateDataValue(key, value.toString())
+        }
+    }
+    def version = apiGet("fw/version", true)?.version
+    if (version) updateDataValue("firmware", version.toString())
+}
+
 // ---------- Mode / State ----------
 
 def setTwinklyMode(String mode) {
+    cancelFlash()
     setMode(mode)
 }
 
@@ -222,6 +384,9 @@ private String colorName(int hue, int sat) {
 }
 
 def refresh() {
+    // Do not record the temporary flash state as the real one
+    if (state.flashSnapshot && now() < (state.flashUntil ?: 0)) return
+
     def mode = apiGet("led/mode")?.mode
     if (!mode) return
     rememberMode(mode)
@@ -240,6 +405,7 @@ def refresh() {
     }
 
     loadEffects()
+    syncCurrentEffect(mode)
 }
 
 // ---------- HTTP / Authentication ----------
@@ -337,3 +503,4 @@ private boolean apiPost(String path, Map body) {
 private int clamp(value, int min, int max) {
     return Math.max(min, Math.min(max, value as int))
 }
+
