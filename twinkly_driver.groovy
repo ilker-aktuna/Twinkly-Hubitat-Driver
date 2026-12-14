@@ -159,7 +159,7 @@ def setEffect(number) {
     Map effect = effects[index]
     boolean ok
     if (effect.type == "movie") {
-        ok = apiPost("led/movies/current", [id: effect.id]) && setMode("movie")
+        ok = apiPost("movies/current", [id: effect.id]) && setMode("movie")
     } else {
         ok = apiPost("led/effects/current", [effect_id: effect.id]) &&
                 setMode("effect", [effect_id: effect.id])
@@ -176,11 +176,11 @@ def setEffectByName(String name) {
     if (!wanted) return
 
     List effects = state.effects ?: loadEffects()
-    int index = effects.findIndexOf { it.name.equalsIgnoreCase(wanted) }
+    int index = findEffect(effects, wanted)
     if (index < 0) {
         // It may have been uploaded after the last refresh
         effects = loadEffects()
-        index = effects.findIndexOf { it.name.equalsIgnoreCase(wanted) }
+        index = findEffect(effects, wanted)
     }
     if (index < 0) {
         log.warn "No effect named '${wanted}'. Available: ${effects*.name.join(', ')}"
@@ -189,11 +189,20 @@ def setEffectByName(String name) {
     setEffect(index)
 }
 
+// The device cuts movie names to 15 characters, so a longer full name must match too
+private int findEffect(List effects, String wanted) {
+    int index = effects.findIndexOf { it.name.equalsIgnoreCase(wanted) }
+    if (index >= 0) return index
+    return effects.findIndexOf {
+        it.type == "movie" && it.name.length() >= 15 && wanted.toLowerCase().startsWith(it.name.toLowerCase())
+    }
+}
+
 // Picks up effect changes made outside Hubitat (e.g. in the Twinkly app)
 private void syncCurrentEffect(String mode) {
     if (!(mode in ["effect", "movie"])) return
 
-    def current = apiGet(mode == "effect" ? "led/effects/current" : "led/movies/current", true)
+    def current = apiGet(mode == "effect" ? "led/effects/current" : "movies/current", true)
     def id = mode == "effect" ? current?.effect_id : current?.id
     if (id == null) return
 
