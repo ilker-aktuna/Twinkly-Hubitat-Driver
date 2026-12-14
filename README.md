@@ -11,6 +11,9 @@ It uses the community-documented [Twinkly REST API](https://xled-docs.readthedoc
 - Color (requires Twinkly firmware 2.7.1 or newer)
 - Effects: built-in effects and movies uploaded to the device
 - Mode selection: `off`, `color`, `effect`, `movie`, `demo`, `playlist`
+- Temporary color flash for notifications, then restore of the previous state
+- Current effect stays in sync with changes made in the Twinkly app (on refresh)
+- Device info (model, LED count, firmware version) on the device page
 - Periodic status refresh
 - No username or password needed
 
@@ -50,10 +53,19 @@ The device works with Dashboards, Rule Machine and other Hubitat apps.
 | `setLevel` | Set brightness (0–100) |
 | `setColor`, `setHue`, `setSaturation` | Set a static color |
 | `setEffect`, `setNextEffect`, `setPreviousEffect` | Select an effect or movie |
+| `setEffectByName` | Select an effect or movie by its name |
+| `flashColor` | Show a color for a while, then restore the previous state (firmware 2.7.1+) |
 | `setTwinklyMode` | Switch the operation mode directly |
 | `refresh` | Read the current state from the device |
 
-Effect numbers are listed in the `lightEffects` attribute.
+Effect numbers and names are listed in the `lightEffects` attribute. Uploaded movies keep their own names, built-in effects are named `Effect 1`, `Effect 2`, and so on.
+
+### Notifications
+
+`flashColor(color, seconds, level)` is useful in Rule Machine, for example to light up red for 10 seconds when the doorbell rings. In Rule Machine, run it as a custom action.
+
+- Colors: `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`, `pink`, `white`
+- Defaults: 10 seconds, brightness 100
 
 ## Troubleshooting
 
