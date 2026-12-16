@@ -5,6 +5,7 @@
  *
  *  Discovery: UDP broadcast to port 5555 with the message 0x01 + "discover", every reply is
  *  confirmed with GET /xled/v1/gestalt. Optional fallback: scan the hub's /24 subnet.
+ *  written by ilker Aktuna
  */
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
