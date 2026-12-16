@@ -1,6 +1,7 @@
 /**
  *  Twinkly Local Driver for Hubitat
  *  API: https://xled-docs.readthedocs.io/en/latest/rest_api.html (unofficial, community docs)
+ * written by ilker Aktuna
  */
 import groovy.json.JsonOutput
 import groovy.transform.Field
