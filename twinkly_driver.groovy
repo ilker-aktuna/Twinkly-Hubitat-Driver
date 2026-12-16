@@ -1,10 +1,12 @@
 /**
  *  Twinkly Local Driver for Hubitat
  *  API: https://xled-docs.readthedocs.io/en/latest/rest_api.html (unofficial, community docs)
- * Written by ilker Aktuna
  */
 import groovy.json.JsonOutput
 import groovy.transform.Field
+
+// Commands that are also sent to the group members (when "Group member IPs" is set)
+@Field static final List FANOUT_PATHS = ["led/mode", "led/color", "led/out/brightness"]
 
 // Twinkly scale: [hue 0-359, saturation 0-255]
 @Field static final Map FLASH_COLORS = [
@@ -38,6 +40,8 @@ metadata {
 
     preferences {
         input name: "deviceIp", type: "text", title: "Twinkly IP address", required: true
+        input name: "groupMembers", type: "text", title: "Group member IPs (optional)",
+                description: "Comma separated. Color, brightness and mode commands are also sent to these devices."
         input name: "onMode", type: "enum", title: "Mode used by 'On'",
                 options: ["last", "movie", "effect", "color", "demo", "playlist"], defaultValue: "last"
         input name: "pollMinutes", type: "enum", title: "Polling interval (minutes)",
@@ -55,6 +59,7 @@ def installed() {
 def updated() {
     state.remove("token")
     state.remove("tokenExpires")
+    state.remove("tokens")
     initialize()
     if (logEnable) runIn(1800, "logsOff")
 }
@@ -352,6 +357,21 @@ def loadDeviceInfo() {
     }
     def version = apiGet("fw/version", true)?.version
     if (version) updateDataValue("firmware", version.toString())
+
+    // Twinkly groups: one master, the others follow it as slaves
+    def sync = apiGet("led/movie/config", true)?.sync
+    String role = sync?.mode ?: "none"
+    updateDataValue("groupRole", role)
+    if (sync?.master_id) updateDataValue("groupMasterId", sync.master_id.toString())
+    else removeDataValue("groupMasterId")
+    if (role == "slave") {
+        log.warn "This device is a group slave. Control the group through its master device."
+    }
+
+    // Undocumented endpoint. The raw answer is kept to help improving group support.
+    def group = apiGet("application/group", true)
+    if (group) updateDataValue("groupInfo", JsonOutput.toJson(group - [code: 1000]).take(500))
+    else removeDataValue("groupInfo")
 }
 
 // ---------- Mode / State ----------
@@ -419,40 +439,57 @@ def refresh() {
 
 // ---------- HTTP / Authentication ----------
 
-private String baseUri() {
-    return "http://${deviceIp?.trim()}/xled/v1/"
+private String primaryHost() {
+    return deviceIp?.trim()
+}
+
+private List memberHosts() {
+    return (groupMembers ?: "").split(/[,;\s]+/).collect { it.trim() }
+            .findAll { it && it != primaryHost() }
+}
+
+private String baseUri(String host) {
+    return "http://${host}/xled/v1/"
 }
 
 // The API has no user/password: login sends a random challenge, verify echoes the response
-private boolean login() {
+private boolean login(String host) {
+    boolean primary = host == primaryHost()
     byte[] challenge = new byte[32]
     new Random().nextBytes(challenge)
 
     try {
-        Map auth = httpJson("post", "login", [challenge: challenge.encodeBase64().toString()], null)
+        Map auth = httpJson(host, "post", "login", [challenge: challenge.encodeBase64().toString()], null)
         if (!auth?.authentication_token) {
-            log.warn "Login failed: ${auth}"
+            logProblem(primary, "Login to ${host} failed: ${auth}")
             return false
         }
-        Map verify = httpJson("post", "verify",
+        Map verify = httpJson(host, "post", "verify",
                 ["challenge-response": auth["challenge-response"]], auth.authentication_token)
         if (verify?.code != 1000) {
-            log.warn "Verify failed: ${verify}"
+            logProblem(primary, "Verify on ${host} failed: ${verify}")
             return false
         }
-        state.token = auth.authentication_token
         long lifetime = (auth.authentication_token_expires_in ?: 14400) as long
-        state.tokenExpires = now() + (lifetime - 60) * 1000
+        Map tokens = state.tokens ?: [:]
+        tokens[host] = [token: auth.authentication_token, expires: now() + (lifetime - 60) * 1000]
+        state.tokens = tokens
         return true
     } catch (Exception e) {
-        log.warn "Cannot log in to Twinkly at ${deviceIp}: ${e.message}"
-        sendEvent(name: "connection", value: "offline")
+        logProblem(primary, "Cannot log in to Twinkly at ${host}: ${e.message}")
+        if (primary) sendEvent(name: "connection", value: "offline")
         return false
     }
 }
 
-private Map httpJson(String method, String path, Map body, String token) {
-    Map params = [uri: baseUri() + path, contentType: "application/json", timeout: 5]
+// Problems with group members are not worth a warning on every command
+private void logProblem(boolean primary, String message) {
+    if (primary) log.warn message
+    else if (logEnable) log.debug message
+}
+
+private Map httpJson(String host, String method, String path, Map body, String token) {
+    Map params = [uri: baseUri(host) + path, contentType: "application/json", timeout: 5]
     if (token) params.headers = ["X-Auth-Token": token]
     if (body != null) {
         params.requestContentType = "application/json"
@@ -464,39 +501,46 @@ private Map httpJson(String method, String path, Map body, String token) {
     if (method == "post") httpPost(params, handler)
     else httpGet(params, handler)
 
-    if (logEnable) log.debug "${method.toUpperCase()} ${path} ${body ?: ''} -> ${result}"
+    if (logEnable) log.debug "${host} ${method.toUpperCase()} ${path} ${body ?: ''} -> ${result}"
     return result
 }
 
-// Returns the response map on success, otherwise null
-private Map apiCall(String method, String path, Map body, boolean optional, boolean retry = true) {
-    if (!deviceIp) {
+// Returns the response map on success, otherwise null. host: null means the main device.
+private Map apiCall(String method, String path, Map body, boolean optional, boolean retry = true, String host = null) {
+    String target = host ?: primaryHost()
+    boolean primary = target == primaryHost()
+    if (!target) {
         log.warn "Twinkly IP address is not set"
         return null
     }
-    if (!state.token || now() > (state.tokenExpires ?: 0)) {
-        if (!login()) return null
+
+    Map entry = state.tokens ? state.tokens[target] : null
+    if (!entry?.token || now() > (entry.expires ?: 0)) {
+        if (!login(target)) return null
+        entry = state.tokens[target]
     }
 
     try {
-        Map result = httpJson(method, path, body, state.token)
-        sendEvent(name: "connection", value: "online")
+        Map result = httpJson(target, method, path, body, entry.token)
+        if (primary) sendEvent(name: "connection", value: "online")
         if (result?.code != null && result.code != 1000) {
-            if (!optional) log.warn "${path} returned application code ${result.code}"
+            if (!optional && primary) log.warn "${path} returned application code ${result.code}"
             return null
         }
         return result
     } catch (groovyx.net.http.HttpResponseException e) {
         // 401: token expired, or another client (e.g. the Twinkly app) logged in
         if (e.response?.status == 401 && retry) {
-            state.remove("token")
-            return apiCall(method, path, body, optional, false)
+            Map tokens = state.tokens ?: [:]
+            tokens.remove(target)
+            state.tokens = tokens
+            return apiCall(method, path, body, optional, false, host)
         }
-        if (!optional) log.warn "${path} failed: HTTP ${e.response?.status}"
+        if (!optional) logProblem(primary, "${target} ${path} failed: HTTP ${e.response?.status}")
         return null
     } catch (Exception e) {
-        log.warn "${path} failed: ${e.message}"
-        sendEvent(name: "connection", value: "offline")
+        logProblem(primary, "${target} ${path} failed: ${e.message}")
+        if (primary) sendEvent(name: "connection", value: "offline")
         return null
     }
 }
@@ -506,10 +550,15 @@ private Map apiGet(String path, boolean optional = false) {
 }
 
 private boolean apiPost(String path, Map body) {
-    return apiCall("post", path, body, false) != null
+    if (apiCall("post", path, body, false) == null) return false
+
+    // Group members get the same command. Their failures are not reported as errors.
+    if (path in FANOUT_PATHS) {
+        memberHosts().each { String member -> apiCall("post", path, body, true, true, member) }
+    }
+    return true
 }
 
 private int clamp(value, int min, int max) {
     return Math.max(min, Math.min(max, value as int))
 }
-
